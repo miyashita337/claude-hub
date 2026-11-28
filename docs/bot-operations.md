@@ -311,7 +311,7 @@ access.json は毎メッセージ読み込まれるため、編集は即反映�
 
 | 状況 | 返る 1 行 |
 |---|---|
-| 送信元が `dispatchFrom` に無い / group 未登録 / access.json を読めない | `🚫 この送信元は /dispatch を許可されていません（<reason>: 説明）。` |
+| 送信元が `dispatchFrom` にも env `DISPATCH_ALLOWED_SOURCE_IDS` にも無い / group 未登録 / access.json を読めない | `🚫 この送信元は /dispatch を許可されていません（<reason>: 説明）。` |
 | 部署チャンネルではない #corp（`CHANNEL_MAP` の `dispatchTarget: false`） | `🚫 /dispatch はこのチャンネルでは受け付けていません。部署チャンネルで投稿してください。` |
 
 `CHANNEL_MAP` に無いチャンネルには返さない（Supervisor が管理していない場所で、claudeHubExit や他 Bot のチャンネルかもしれないため。従来どおり無反応）。

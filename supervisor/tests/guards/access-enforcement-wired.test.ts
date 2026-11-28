@@ -169,7 +169,12 @@ describe("dispatch refusal reaches the poster (#568)", () => {
       "senderIsBot: message.author.bot || Boolean(message.webhookId),",
     );
     expect(call).toContain("isDispatchSourceAllowed(");
-    expect(call).toContain("post: async (text) => {");
+    // The reply must actually go to the channel the message came from: a
+    // `post` that drops the text would pass every behavioral test (they inject
+    // their own recorder), so the real send is pinned here.
+    expect(call).toMatch(
+      /post: async \(text\) => \{\s+await \(message\.channel as TextChannel\)\.send\(text\);\s+\},/,
+    );
   });
 
   test("the gate itself never receives a snowflake or the message body", async () => {
