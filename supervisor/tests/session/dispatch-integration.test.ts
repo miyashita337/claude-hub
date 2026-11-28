@@ -10,6 +10,7 @@ import {
   parseDispatchCommand,
   runDispatch,
   buildDispatchFailureNotice,
+  gateDispatch,
 } from "../../src/session/dispatch";
 import type { DispatchSessionManager } from "../../src/session/dispatch";
 
@@ -37,6 +38,10 @@ interface SimResult {
   stopCalls: string[];
   /** What bot.ts would have posted into the dispatch thread (#429). */
   posts: string[];
+  /** What bot.ts would have posted into the channel itself on a denial (#568). */
+  channelPosts: string[];
+  /** Denial log lines the gate emitted. */
+  warnings: string[];
   threadsCreated: number;
 }
 
@@ -56,11 +61,20 @@ async function simulateDispatch(opts: {
    * the pane never rendered the command.
    */
   sendResult?: { error?: string; sendFailed?: boolean };
+  /** bot / webhook sender (discord.js `author.bot` / `webhookId`). Default: human. */
+  senderIsBot?: boolean;
+  /**
+   * The channel's `CHANNEL_MAP` entry. Default: a department channel (`{}`).
+   * `null` models a channel the Supervisor does not manage.
+   */
+  channelConfig?: { dispatchTarget?: boolean } | null;
 }): Promise<SimResult> {
   const startCalls: Array<{ threadId: string; branch?: string }> = [];
   const sendCalls: Array<{ threadId: string; message: string }> = [];
   const stopCalls: string[] = [];
   const posts: string[] = [];
+  const channelPosts: string[] = [];
+  const warnings: string[] = [];
   let threadsCreated = 0;
 
   const manager: DispatchSessionManager = {
@@ -78,17 +92,33 @@ async function simulateDispatch(opts: {
     },
   };
 
-  const base = { startCalls, sendCalls, stopCalls, posts, get threadsCreated() {
+  const base = { startCalls, sendCalls, stopCalls, posts, channelPosts, warnings, get threadsCreated() {
     return threadsCreated;
   } };
 
-  // Step 1: authorize the source (fail-closed).
-  const decision = isDispatchSourceAllowed(
-    loadAccessPolicy(opts.accessPath),
-    opts.channelId,
-    opts.sourceId,
-  );
-  if (!decision.allowed) {
+  // Step 1: the real gate bot.ts calls (channel + source, fail-closed). On a
+  // refusal it logs and — for a human poster only — replies in the channel (#568).
+  const gate = await gateDispatch({
+    config: opts.channelConfig === null ? undefined : (opts.channelConfig ?? {}),
+    channelName: "agent-base",
+    senderIsBot: opts.senderIsBot ?? false,
+    authorize: () =>
+      isDispatchSourceAllowed(
+        loadAccessPolicy(opts.accessPath),
+        opts.channelId,
+        opts.sourceId,
+      ),
+    post: async (text) => {
+      channelPosts.push(text);
+    },
+    warn: (line) => {
+      warnings.push(line);
+    },
+  });
+  if (gate.action === "ignore") {
+    return { outcome: "ignored", ...base, threadsCreated };
+  }
+  if (gate.action === "refused") {
     return { outcome: "denied", ...base, threadsCreated };
   }
 
@@ -172,6 +202,119 @@ describe("dispatch integration (auth -> parse -> run)", () => {
     expect(r.threadsCreated).toBe(1);
     expect(r.startCalls).toEqual([{ threadId: "thread-1", branch: "corp-dispatch-42" }]);
     expect(r.sendCalls).toEqual([{ threadId: "thread-1", message: "/impl 42" }]);
+  });
+
+  test("#568 J1: 許可外の人の /dispatch → チャンネルに拒否理由が 1 回返り、セッションは起動しない", async () => {
+    writePolicy([SOURCE]);
+    const r = await simulateDispatch({
+      accessPath,
+      channelId: CHANNEL_ID,
+      sourceId: OUTSIDER,
+      content: "/dispatch x 1",
+    });
+    expect(r.outcome).toBe("denied");
+    expect(r.channelPosts).toHaveLength(1);
+    expect(r.channelPosts[0]).toContain("source_not_allowlisted");
+    expect(r.startCalls).toHaveLength(0);
+    expect(r.sendCalls).toHaveLength(0);
+    expect(r.threadsCreated).toBe(0);
+    // The denial is still logged, without the source / channel snowflake.
+    expect(r.warnings).toHaveLength(1);
+    expect(r.warnings[0]).toContain("Dispatch denied (reason=source_not_allowlisted)");
+    expect(r.warnings[0]).not.toContain(OUTSIDER);
+    expect(r.warnings[0]).not.toContain(CHANNEL_ID);
+    expect(r.channelPosts[0]).not.toContain(OUTSIDER);
+    expect(r.channelPosts[0]).not.toContain(CHANNEL_ID);
+  });
+
+  test("#568: group 未登録のチャンネル → 人には channel_not_configured を返し、起動しない", async () => {
+    writePolicy([SOURCE]);
+    const r = await simulateDispatch({
+      accessPath,
+      channelId: "000000000000000000",
+      sourceId: SOURCE,
+      content: "/dispatch x 1",
+    });
+    expect(r.outcome).toBe("denied");
+    expect(r.channelPosts).toHaveLength(1);
+    expect(r.channelPosts[0]).toContain("channel_not_configured");
+    expect(r.startCalls).toHaveLength(0);
+  });
+
+  test("#568 J3: 本社（dispatchTarget: false）→ dispatchFrom に載る人でも起動せず、部署チャンネルを案内する", async () => {
+    writePolicy([SOURCE]);
+    const r = await simulateDispatch({
+      accessPath,
+      channelId: CHANNEL_ID,
+      sourceId: SOURCE,
+      content: "/dispatch corp-dispatch-1 1",
+      channelConfig: { dispatchTarget: false },
+    });
+    expect(r.outcome).toBe("denied");
+    expect(r.channelPosts).toHaveLength(1);
+    expect(r.channelPosts[0]).toContain("部署チャンネルで投稿してください");
+    expect(r.warnings[0]).toContain("reason=not_department");
+    expect(r.startCalls).toHaveLength(0);
+    expect(r.threadsCreated).toBe(0);
+  });
+
+  test("#568: 本社への bot の /dispatch → 返信なしで消費する（起動しない）", async () => {
+    writePolicy([SOURCE]);
+    const r = await simulateDispatch({
+      accessPath,
+      channelId: CHANNEL_ID,
+      sourceId: SOURCE,
+      content: "/dispatch corp-dispatch-1 1",
+      channelConfig: { dispatchTarget: false },
+      senderIsBot: true,
+    });
+    expect(r.outcome).toBe("denied");
+    expect(r.channelPosts).toHaveLength(0);
+    expect(r.warnings).toHaveLength(1);
+    expect(r.startCalls).toHaveLength(0);
+  });
+
+  test("#568: Supervisor が管理していないチャンネル → 返信もログもなく通常処理へ返す", async () => {
+    writePolicy([SOURCE]);
+    const r = await simulateDispatch({
+      accessPath,
+      channelId: CHANNEL_ID,
+      sourceId: SOURCE,
+      content: "/dispatch corp-dispatch-1 1",
+      channelConfig: null,
+    });
+    expect(r.outcome).toBe("ignored");
+    expect(r.channelPosts).toHaveLength(0);
+    expect(r.warnings).toHaveLength(0);
+    expect(r.startCalls).toHaveLength(0);
+  });
+
+  test("#568: 許可外の bot / webhook の /dispatch → 何も返さない（応答ループ防止）", async () => {
+    writePolicy([SOURCE]);
+    const r = await simulateDispatch({
+      accessPath,
+      channelId: CHANNEL_ID,
+      sourceId: OUTSIDER,
+      content: "/dispatch x 1",
+      senderIsBot: true,
+    });
+    expect(r.outcome).toBe("denied");
+    expect(r.channelPosts).toHaveLength(0);
+    expect(r.startCalls).toHaveLength(0);
+  });
+
+  test("#568 J2: dispatchFrom に入れた人（会長）の /dispatch → 起動し、拒否の返信は出ない", async () => {
+    const OWNER = "111111111111111111";
+    writePolicy([SOURCE, OWNER]);
+    const r = await simulateDispatch({
+      accessPath,
+      channelId: CHANNEL_ID,
+      sourceId: OWNER,
+      content: "/dispatch corp-dispatch-839 839 article",
+    });
+    expect(r.outcome).toBe("started");
+    expect(r.channelPosts).toHaveLength(0);
+    expect(r.sendCalls).toEqual([{ threadId: "thread-1", message: "/article 839" }]);
   });
 
   test("allowed source + pdca mode → session started, /pdca injected (Epic)", async () => {

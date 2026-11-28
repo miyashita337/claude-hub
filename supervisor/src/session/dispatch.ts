@@ -32,6 +32,11 @@
  * gateway or a real SessionManager.
  */
 
+import type {
+  DispatchDecision,
+  DispatchDecisionReason,
+} from "../config/access-policy";
+import type { ChannelConfig } from "../config/channels";
 import { resolveWorktreePath } from "./worktree";
 import { formatForDiscord } from "./output-formatter";
 import { formatDispatchFailureReport } from "./dispatch-report";
@@ -192,6 +197,170 @@ export function parseDispatchCommand(content: string): ParsedDispatch {
   }
 
   return { kind: "ok", branch, issueNumber, command };
+}
+
+/**
+ * `/dispatch` を受け付ける「部署チャンネル」か（#568）。
+ *
+ * `CHANNEL_MAP` にあっても `dispatchTarget: false` のチャンネル（本社の #corp）は
+ * 部署ではない。理由は `ChannelConfig.dispatchTarget` のコメントを参照。
+ */
+export function isDepartmentChannel<
+  T extends Pick<ChannelConfig, "dispatchTarget">,
+>(config: T | undefined): config is T {
+  return config !== undefined && config.dispatchTarget !== false;
+}
+
+/** `/dispatch` を断った理由（#568）。 */
+export type DispatchRefusal =
+  /** 送信元が認可されなかった（fail-closed）。reason は粗い enum のみ。 */
+  | { kind: "denied"; reason: Exclude<DispatchDecisionReason, "allowed"> }
+  /** `CHANNEL_MAP` にあるが部署ではないチャンネル（本社の #corp）への投稿。 */
+  | { kind: "not_department" };
+
+export interface DispatchRefusalNoticeInput {
+  refusal: DispatchRefusal;
+  /**
+   * 送信者が bot / webhook か（discord.js の `author.bot` / `webhookId`）。
+   * `/dispatch` は bot ガードより前で処理されるため、ここで除外する。
+   */
+  senderIsBot: boolean;
+}
+
+/**
+ * 拒否理由の日本語訳。粗い enum の訳だけで、送信者・チャンネルの snowflake や
+ * 本文は含めない（ログ方針と同じ）。
+ */
+const DISPATCH_DENIAL_TEXT: Record<
+  Exclude<DispatchDecisionReason, "allowed">,
+  string
+> = {
+  policy_unavailable: "policy_unavailable: access.json を読み込めませんでした",
+  channel_not_configured:
+    "channel_not_configured: このチャンネルは access.json に登録されていません",
+  source_not_allowlisted:
+    "source_not_allowlisted: 送信者がこのチャンネルの dispatchFrom にありません",
+};
+
+/**
+ * `/dispatch` を断ったときにチャンネルへ返す 1 行を決める純関数（#568）。
+ * `null` = 何も返さない（ログだけ残す）。
+ *
+ * 返すのは人の投稿だけ。bot / webhook に返すと、corp dispatch bot のような
+ * 自動送信元との間で応答ループを作りうる。
+ *
+ * `/brief` の拒否通知（`briefDenialNotice`）と違い `allowFrom` では絞らない。
+ * 黙って捨てられた投稿者は「Supervisor が止まっている」のと見分けられず
+ * （2026-11-18 の実例）、`allowFrom` に載っていない人ほど理由を知る手段が無いため。
+ * 文面は enum の訳だけで、誰が許可されているかは出さない。
+ */
+export function dispatchRefusalNotice(
+  input: DispatchRefusalNoticeInput,
+): string | null {
+  if (input.senderIsBot) return null;
+  if (input.refusal.kind === "not_department") {
+    return `🚫 ${DISPATCH_PREFIX} はこのチャンネルでは受け付けていません。部署チャンネルで投稿してください。`;
+  }
+  return `🚫 この送信元は ${DISPATCH_PREFIX} を許可されていません（${DISPATCH_DENIAL_TEXT[input.refusal.reason]}）。`;
+}
+
+/**
+ * {@link dispatchRefusalNotice} が返す 1 行を `post` で投稿する（#568）。投稿したら
+ * `true`。bot.ts の拒否分岐をこの 1 呼び出しに保ち、判定と投稿の配線をテストで押さえる。
+ */
+export async function notifyDispatchRefusal(
+  input: DispatchRefusalNoticeInput,
+  post: (text: string) => Promise<void>,
+): Promise<boolean> {
+  const notice = dispatchRefusalNotice(input);
+  if (notice === null) return false;
+  await post(notice);
+  return true;
+}
+
+export interface DispatchGateInput<T> {
+  /** `CHANNEL_MAP` の引き当て結果。`undefined` = Supervisor が管理していないチャンネル。 */
+  config: T | undefined;
+  /** ログ用のチャンネル名（snowflake ではない）。 */
+  channelName: string;
+  /** 送信者が bot / webhook か。 */
+  senderIsBot: boolean;
+  /**
+   * 送信元の認可（`isDispatchSourceAllowed`）。部署チャンネルのときだけ呼ばれる。
+   * 送信者・チャンネルの id は呼び出し側に閉じ、ここへは判定結果だけが渡る。
+   */
+  authorize: () => DispatchDecision;
+  /**
+   * チャンネルへ 1 行投稿する。失敗（reject）しても関門の結果は変えない:
+   * 返信できなくても拒否は拒否で、`logError` に残して `refused` を返す。
+   */
+  post: (text: string) => Promise<void>;
+  /** 拒否ログの出力先（既定 `console.warn`）。 */
+  warn?: (line: string) => void;
+  /** 返信の投稿に失敗したときの出力先（既定 `console.error`）。 */
+  logError?: (line: string, err: unknown) => void;
+}
+
+export type DispatchGateResult<T> =
+  /** 管理外のチャンネル。ここでは処理せず、呼び出し元の通常処理へ返す（返信もしない）。 */
+  | { action: "ignore" }
+  /** 断った。メッセージはここで消費する（セッションを起動しない）。 */
+  | { action: "refused" }
+  /** 部署チャンネルで、送信元も認可済み。コマンドのパースへ進んでよい。 */
+  | { action: "proceed"; config: T };
+
+/**
+ * `/dispatch` をパースする前の関門（#568）。fail-closed で、順序は次で固定する:
+ *
+ *   1. 管理外のチャンネル → `ignore`。返信しない: Supervisor が管理していない
+ *      場所（claudeHubExit や他 Bot のチャンネルかもしれない）へは投稿しない
+ *   2. 部署ではないチャンネル（本社）→ `refused`。認可より先に見るので、本社の
+ *      `dispatchFrom`（`/brief` 用）に載っている送信元でも起動しない
+ *   3. 送信元が認可されない → `refused`
+ *   4. それ以外 → `proceed`
+ *
+ * 2 と 3 はログを残し、人の投稿にだけ 1 行返す（{@link dispatchRefusalNotice}）。
+ * ログも返信も粗い enum とチャンネル名だけで、id や本文は扱わない。
+ */
+export async function gateDispatch<
+  T extends Pick<ChannelConfig, "dispatchTarget">,
+>(input: DispatchGateInput<T>): Promise<DispatchGateResult<T>> {
+  const warn = input.warn ?? ((line: string) => console.warn(line));
+  const logError =
+    input.logError ??
+    ((line: string, err: unknown) => console.error(line, err));
+  const { config, channelName, senderIsBot } = input;
+  const refuse = async (
+    refusal: DispatchRefusal,
+  ): Promise<DispatchGateResult<T>> => {
+    try {
+      await notifyDispatchRefusal({ refusal, senderIsBot }, input.post);
+    } catch (err) {
+      logError(`[Bot] Dispatch notice failed in channel ${channelName}:`, err);
+    }
+    return { action: "refused" };
+  };
+
+  if (config === undefined) return { action: "ignore" };
+
+  if (!isDepartmentChannel(config)) {
+    warn(
+      `[Bot] Dispatch refused (reason=not_department) in channel ${channelName}; not started`,
+    );
+    return refuse({ kind: "not_department" });
+  }
+
+  const decision = input.authorize();
+  if (decision.allowed) return { action: "proceed", config };
+
+  warn(
+    `[Bot] Dispatch denied (reason=${decision.reason}) in channel ${channelName}; not started`,
+  );
+  // allowed=false のとき reason は "allowed" にならない。DispatchDecision は
+  // 判別共用体ではないので、型を絞るためだけに確かめる（返信が出ないだけで、
+  // どちらでも起動はしない）。
+  if (decision.reason === "allowed") return { action: "refused" };
+  return refuse({ kind: "denied", reason: decision.reason });
 }
 
 /**
