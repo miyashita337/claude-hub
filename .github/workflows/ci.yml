@@ -214,6 +214,7 @@ jobs:
                    tests/session/dispatch-integration.test.ts \
                    tests/session/dispatch-headless.test.ts \
                    tests/session/dispatch-report.test.ts \
+                   tests/session/dispatch-refusal.test.ts \
                    tests/session/corp-brief.test.ts \
                    tests/session/brief-decision.test.ts \
                    tests/session/brief-window.test.ts \

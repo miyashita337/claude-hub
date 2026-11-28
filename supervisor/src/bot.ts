@@ -109,6 +109,7 @@ import {
   runDispatch,
   resolveExecutorMode,
   buildDispatchFailureNotice,
+  gateDispatch,
 } from "./session/dispatch";
 import { realIssueReporterAdapter } from "./session/adapters";
 import { DispatchQueue } from "./session/dispatch-queue";
@@ -1067,36 +1068,23 @@ export async function startBot(token: string): Promise<void> {
 
     const channelName =
       "name" in message.channel ? (message.channel.name as string) : "";
-    const config = CHANNEL_MAP.get(channelName);
-    if (!config) {
-      // Unknown channel: not a valid dispatch target. Treat as "not handled"
-      // so a non-bot author still flows through normal processing; a bot author
-      // is dropped by the caller's bot guard.
-      return false;
-    }
-    const channelId = message.channel.id;
-
-    // Authorize the SOURCE (webhook / bot id). Fail-closed.
-    const decision = isDispatchSourceAllowed(
-      loadAccessPolicy(),
-      channelId,
-      message.author.id,
-    );
-    if (!decision.allowed) {
-      // Identifier-free denial log; never log the source/channel snowflake or
-      // the message body.
-      console.warn(
-        `[Bot] Dispatch denied (reason=${decision.reason}) in channel ${channelName}; not started`
-      );
-      // Consume (drop) the message regardless of bot/human. By here it is a
-      // `/dispatch` in a known department channel and — per the isThread guard
-      // at the top — a non-thread message, which the normal relay path never
-      // acts on anyway. Returning a hard `true` stops it explicitly so a future
-      // refactor of the relay path below cannot let a denied source reach the
-      // privileged session start. (Was `return message.author.bot`: correct but
-      // fragile — both review lenses flagged the implicit semantics.)
-      return true;
-    }
+    // Channel + SOURCE (webhook / bot id) gate, fail-closed. #568: the denial
+    // log and the reply to a human poster live in gateDispatch (dispatch.ts).
+    const gate = await gateDispatch({
+      config: CHANNEL_MAP.get(channelName),
+      channelName,
+      senderIsBot: message.author.bot || Boolean(message.webhookId),
+      authorize: () =>
+        isDispatchSourceAllowed(loadAccessPolicy(), message.channel.id, message.author.id),
+      post: async (text) => {
+        await (message.channel as TextChannel).send(text);
+      },
+    });
+    // "ignore" = unknown channel, left to the caller (which drops bot authors).
+    // "refused" = consumed, so a denied source never reaches the start below.
+    if (gate.action === "ignore") return false;
+    if (gate.action === "refused") return true;
+    const config = gate.config;
 
     const parsed = parseDispatchCommand(content);
     if (parsed.kind === "not_dispatch") {

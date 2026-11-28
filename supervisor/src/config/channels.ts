@@ -28,6 +28,13 @@ export interface ChannelConfig {
    */
   chromeEnabled?: boolean;
   /**
+   * Issue #568: `false` = このチャンネルは `/dispatch` の投入先（部署）ではない。
+   * 既定（未指定）は部署。本社の #corp だけが `false` を持つ: corp の
+   * `dispatchFrom` は `/brief` のための登録で、corp の dispatch 先
+   * （corp `registry.yaml` の `dispatchChannelId`）に #corp は無い。
+   */
+  dispatchTarget?: boolean;
+  /**
    * Issue #449: `/brief <date>` のタップ決裁で claude-hub が実行する CLI。
    * 未設定チャンネルでは brief 決裁経路全体が fail-closed で動かない。
    * どちらも argv 配列（shell を通さない）で、cwd は `dir`。corp 固有の
@@ -54,6 +61,8 @@ export const CHANNEL_MAP = new Map<string, ChannelConfig>([
       channelName: "corp",
       dir: resolve(home, "corp"),
       displayName: "Corp CEO",
+      // #568: 本社は /dispatch の投入先ではない（人の投稿には部署チャンネルを案内する）。
+      dispatchTarget: false,
       // #566: 記事の棚卸しで note 下書きの確認・作成・画像挿入（Claude in Chrome）を行う。
       chromeEnabled: true,
       // #449: 朝レポのタップ決裁。コマンドの契約は corp src/cli.ts

@@ -303,6 +303,21 @@ access.json は毎メッセージ読み込まれるため、編集は即反映�
 
 新しいチャンネルへ `/dispatch` / `/brief` を通すときは、その group に corp dispatch bot の user id を `dispatchFrom` として追加する。**corp の entry を忘れると `/brief` が silent に denied になり朝レポの決裁 UI が出ない**（#445 の実事故）。
 
+#### 人が手で `/dispatch` を投稿する（#568）
+
+`dispatchFrom` は bot 専用ではない。部署チャンネルの group の `dispatchFrom` に会長（`allowFrom` の owner）の Discord user id を足すと、会長がそのチャンネルに `/dispatch <branch> <N> [selector]` を手で投稿して dispatch できる（例: `"dispatchFrom": ["<corp-dispatch-bot>", "<owner>"]`）。ポリシーはメッセージごとに読み直すので、追加後の再起動は要らない。
+
+断ったときは、**人の投稿にだけ**チャンネルへ 1 行返す（`dispatch.ts` の `dispatchRefusalNotice`）。bot・webhook には返さない（corp dispatch bot との応答ループを作らないため）。ログ（`Dispatch denied (reason=...)`）は従来どおり残る。
+
+| 状況 | 返る 1 行 |
+|---|---|
+| 送信元が `dispatchFrom` にも env `DISPATCH_ALLOWED_SOURCE_IDS` にも無い / group 未登録 / access.json を読めない | `🚫 この送信元は /dispatch を許可されていません（<reason>: 説明）。` |
+| 部署チャンネルではない #corp（`CHANNEL_MAP` の `dispatchTarget: false`） | `🚫 /dispatch はこのチャンネルでは受け付けていません。部署チャンネルで投稿してください。` |
+
+`CHANNEL_MAP` に無いチャンネルには返さない（Supervisor が管理していない場所で、claudeHubExit や他 Bot のチャンネルかもしれないため。従来どおり無反応）。
+
+#corp は本社で、部署チャンネルではない。corp の `dispatchFrom` は `/brief` のための登録なので、そこに載っている送信元が #corp に `/dispatch` を投稿しても起動しない（#568 より前は、載っていれば ~/corp でセッションが起動していた）。スレッド内の `/dispatch` はこの経路の対象外で、従来どおりそのスレッドのセッションへ通常のメッセージとして渡る。
+
 `/brief` は #449 以降セッションを介さない: supervisor が `ChannelConfig.brief`（`config/channels.ts`）の proposals CLI を実行して未決提案を取得し、チャンネル直下に承認/却下/保留ボタンを post する。**ボタンを押せる（= 決裁を確定できる）のは group の `allowFrom` に列挙されたユーザーのみ**（`brief-decision.ts`、ask-components と同じゲート）。`brief` 設定の無いチャンネルでは `/brief` は「実行設定がありません」で fail-closed になる。
 
 ## Permission Mode (claudeHubExit)

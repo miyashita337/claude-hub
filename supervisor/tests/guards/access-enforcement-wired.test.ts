@@ -98,8 +98,13 @@ describe("dispatch transport is wired fail-closed (#32 / S7)", () => {
     // Source authorization must precede both parsing and the actual start.
     expect(authIdx).toBeLessThan(parseIdx);
     expect(authIdx).toBeLessThan(runIdx);
-    // A denied decision must not proceed to runDispatch.
-    expect(src).toContain("decision.allowed");
+    // A denied decision must not proceed to runDispatch. (#568: the decision
+    // is consumed inside gateDispatch; bot.ts acts on its result. The refusal
+    // wiring is pinned in the #568 block below.)
+    expect(await read("src/session/dispatch.ts")).toContain(
+      'if (decision.allowed) return { action: "proceed", config };',
+    );
+    expect(src).toContain('if (gate.action === "refused") return true;');
   });
 
   test("dispatch denial logs do not interpolate raw source/channel ids or body", async () => {
@@ -112,6 +117,75 @@ describe("dispatch transport is wired fail-closed (#32 / S7)", () => {
       expect(line).not.toContain("message.author.id");
       expect(line).not.toContain("message.content");
     }
+  });
+});
+
+/**
+ * Issue #568: a refused `/dispatch` must reach the human poster, not just the
+ * log. The decision (who gets a line, what it says) is covered behaviorally in
+ * tests/session/dispatch-refusal.test.ts; this guard pins the bot.ts WIRING so
+ * a refactor cannot drop the reply (back to a silent drop) or let a refused
+ * message continue into the privileged session start.
+ */
+describe("dispatch refusal reaches the poster (#568)", () => {
+  /** Source of `handleDispatchMessage` only, so a match elsewhere cannot pass. */
+  async function dispatchHandlerBody(): Promise<string> {
+    const src = await read("src/bot.ts");
+    const start = src.indexOf("async function handleDispatchMessage(");
+    const end = src.indexOf("async function handleOrchestrateMessage(");
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    return src.slice(start, end);
+  }
+
+  test("bot.ts gates every /dispatch through gateDispatch before parsing", async () => {
+    const body = await dispatchHandlerBody();
+    const gateIdx = body.indexOf("await gateDispatch({");
+    const parseIdx = body.indexOf("parseDispatchCommand(content)");
+    const runIdx = body.indexOf("runDispatch(");
+    expect(gateIdx).toBeGreaterThan(-1);
+    expect(gateIdx).toBeLessThan(parseIdx);
+    expect(gateIdx).toBeLessThan(runIdx);
+  });
+
+  test("both non-proceed results return before the parse step", async () => {
+    const body = await dispatchHandlerBody();
+    const ignoreIdx = body.indexOf('if (gate.action === "ignore") return false;');
+    const refusedIdx = body.indexOf('if (gate.action === "refused") return true;');
+    const parseIdx = body.indexOf("parseDispatchCommand(content)");
+    expect(ignoreIdx).toBeGreaterThan(-1);
+    expect(refusedIdx).toBeGreaterThan(-1);
+    expect(ignoreIdx).toBeLessThan(parseIdx);
+    expect(refusedIdx).toBeLessThan(parseIdx);
+  });
+
+  test("the gate receives the sender's bot / webhook flag", async () => {
+    const body = await dispatchHandlerBody();
+    const call = body.slice(
+      body.indexOf("await gateDispatch({"),
+      body.indexOf('if (gate.action === "ignore")'),
+    );
+    expect(call).toContain(
+      "senderIsBot: message.author.bot || Boolean(message.webhookId),",
+    );
+    expect(call).toContain("isDispatchSourceAllowed(");
+    // The reply must actually go to the channel the message came from: a
+    // `post` that drops the text would pass every behavioral test (they inject
+    // their own recorder), so the real send is pinned here.
+    expect(call).toMatch(
+      /post: async \(text\) => \{\s+await \(message\.channel as TextChannel\)\.send\(text\);\s+\},/,
+    );
+  });
+
+  test("the gate itself never receives a snowflake or the message body", async () => {
+    // Its input type has no id / content field, so the denial log and the
+    // reply cannot leak one (behavior: tests/session/dispatch-integration.test.ts).
+    const src = await read("src/session/dispatch.ts");
+    const start = src.indexOf("export interface DispatchGateInput<T> {");
+    expect(start).toBeGreaterThan(-1);
+    const fields = src.slice(start, src.indexOf("\n}", start));
+    expect(fields).toContain("authorize: () => DispatchDecision;");
+    expect(fields).not.toMatch(/\b(channelId|sourceId|authorId|content)\??:/);
   });
 });
 
